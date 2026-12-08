@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>thinking-mind-anime — Interactive Neural Thought Constellation</title>
+    <meta
+      name="description"
+      content="Interactive 3D/2D neural thought constellation & synaptic comet-pulse visualization library powered by Three.js"
+    />
+  </head>
+  <body>
+    <div id="app"></div>
+    <div id="mode-bar" role="tablist" aria-label="形态切换">
+      <button class="mode-pill active" data-mode="brain" type="button">3D 大脑</button>
+      <button class="mode-pill" data-mode="sphere" type="button">3D 球形</button>
+      <button class="mode-pill" data-mode="plane2d" type="button">2D 神经网络</button>
+      <span class="bar-divider" aria-hidden="true"></span>
+      <a
+        class="mode-pill repo-link"
+        href="https://github.com/Zoupers/thinking-mind-anime"
+        target="_blank"
+        rel="noopener noreferrer"
+      >
+        GitHub ↗
+      </a>
+    </div>
+    <div id="hud">
+      <div class="hud-title">THINKING MIND · 3D 大脑思维网络</div>
+      <div class="hud-hint">左键旋转 · 滚轮缩放 · 移动鼠标引力互动 · 双击触发彗星脉冲 · 右上角实时调参</div>
+    </div>
+    <script type="module" src="/demo/main.ts"></script>
+  </body>
+</html>
