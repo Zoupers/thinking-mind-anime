@@ -29,6 +29,95 @@
       <div class="hud-title">THINKING MIND · 3D 大脑思维网络</div>
       <div class="hud-hint">左键旋转 · 滚轮缩放 · 移动鼠标引力互动 · 双击触发彗星脉冲 · 右上角实时调参</div>
     </div>
+    <div id="lifecycle-dock" aria-label="大脑生命周期演化控制栏">
+      <div class="dock-row dock-header">
+        <div class="dock-left">
+          <button id="lc-play-btn" class="dock-icon-btn" type="button" title="播放 / 暂停生命周期 (Space)">
+            <span id="lc-play-icon">⏸</span>
+          </button>
+          <button id="lc-rebirth-btn" class="dock-chip rebirth-btn" type="button" title="开启新一世重生">
+            ✦ 重生
+          </button>
+          <div id="lc-stage-badge" class="stage-badge" data-stage="birth">
+            <span id="lc-stage-dot" class="stage-dot"></span>
+            <span id="lc-stage-text">第 1 世 · 初生萌芽 · 1 岁</span>
+            <span id="lc-stage-metrics" class="stage-metrics">节点 18/620 · 活跃 0% · 本世峰 138%</span>
+          </div>
+        </div>
+        <div class="dock-right">
+          <div class="seg-group" id="lc-mode-group" role="group" aria-label="生命周期模式">
+            <button class="seg-btn active" data-lmode="timeline" type="button">时间轴</button>
+            <button class="seg-btn" data-lmode="manual" type="button">自由调节</button>
+            <button class="seg-btn" data-lmode="off" type="button">常驻</button>
+          </div>
+          <div class="seg-group" id="lc-death-group" role="group" aria-label="末年与死亡样式">
+            <button class="seg-btn active" data-death="dissolve" type="button" title="末梢化作星尘余烬飘散">余烬逸散</button>
+            <button class="seg-btn" data-death="fade" type="button" title="保持轮廓静默熄灭">熄灭静默</button>
+            <button class="seg-btn" data-death="collapse" type="button" title="外层瓦解向中心回缩">回归坍缩</button>
+          </div>
+          <button id="lc-loop-btn" class="dock-chip active" type="button" title="死亡静默后是否自动轮回重生">
+            ↻ 轮回
+          </button>
+        </div>
+      </div>
+
+      <div id="lc-timeline-panel" class="dock-panel">
+        <div class="scrubber-wrap">
+          <input
+            id="lc-scrubber"
+            type="range"
+            min="0"
+            max="1"
+            step="0.001"
+            value="0.02"
+            aria-label="生命周期时间轴"
+          />
+        </div>
+        <div class="stage-markers">
+          <button class="stage-jump" data-stage="birth" data-progress="0.029" type="button">
+            <span class="stage-name">初生</span>
+            <span class="stage-age">0–6岁</span>
+          </button>
+          <button class="stage-jump" data-stage="growth" data-progress="0.135" type="button">
+            <span class="stage-name">成长</span>
+            <span class="stage-age">6–22岁</span>
+          </button>
+          <button class="stage-jump" data-stage="prime" data-progress="0.384" type="button">
+            <span class="stage-name">壮年巅峰</span>
+            <span class="stage-age">22–65岁</span>
+          </button>
+          <button class="stage-jump" data-stage="twilight" data-progress="0.768" type="button">
+            <span class="stage-name">末年衰退</span>
+            <span class="stage-age">65–94岁</span>
+          </button>
+          <button class="stage-jump" data-stage="death" data-progress="0.928" type="button">
+            <span class="stage-name">寂灭</span>
+            <span class="stage-age">94–100岁</span>
+          </button>
+        </div>
+      </div>
+
+      <div id="lc-manual-panel" class="dock-panel hidden">
+        <div class="manual-sliders">
+          <label class="manual-item">
+            <span class="manual-head"><span>发育成长</span><strong id="lc-manual-growth-val">100%</strong></span>
+            <input id="lc-manual-growth" type="range" min="0" max="1" step="0.01" value="1" />
+          </label>
+          <label class="manual-item">
+            <span class="manual-head"><span>思维活跃</span><strong id="lc-manual-activity-val">135%</strong></span>
+            <input id="lc-manual-activity" type="range" min="0" max="1.7" step="0.01" value="1.35" />
+          </label>
+          <label class="manual-item">
+            <span class="manual-head"><span>衰老消逝</span><strong id="lc-manual-aging-val">0%</strong></span>
+            <input id="lc-manual-aging" type="range" min="0" max="1" step="0.01" value="0" />
+          </label>
+        </div>
+      </div>
+
+      <div id="lc-off-panel" class="dock-panel hidden">
+        <div class="off-note">常驻壮年模式 · 点击「时间轴」观演生老病死与轮回，或切至「自由调节」独立控制成长与活跃度</div>
+      </div>
+    </div>
     <script type="module" src="/demo/main.ts"></script>
   </body>
 </html>

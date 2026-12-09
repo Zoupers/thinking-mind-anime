@@ -1,6 +1,27 @@
 export type ColorTheme = 'emeraldCosmic' | 'auroraCyber' | 'quantumCyan';
 export type MouseGravityMode = 'attract' | 'repel';
 export type MindFormMode = 'brain' | 'sphere' | 'plane2d';
+export type MindLifecycleMode = 'off' | 'timeline' | 'manual';
+export type MindDeathStyle = 'dissolve' | 'fade' | 'collapse';
+export type MindLifeStage = 'birth' | 'growth' | 'prime' | 'twilight' | 'death' | 'rebirth';
+
+export interface LifecycleSnapshot {
+  mode: MindLifecycleMode;
+  stage: MindLifeStage;
+  progress: number;
+  ageYears: number;
+  growth: number;
+  activity: number;
+  peakActivity: number;
+  aging: number;
+  deathProgress: number;
+  activeNodes: number;
+  totalNodes: number;
+  deathStyle: MindDeathStyle;
+  autoPlay: boolean;
+  enableRebirth: boolean;
+  generation: number;
+}
 
 export interface MindParams {
   seed: number;
@@ -56,6 +77,20 @@ export interface MindParams {
   exposure: number;
   autoRotate: boolean;
   autoRotateSpeed: number;
+
+  // Lifecycle Evolution (Birth -> Growth -> Prime -> Twilight -> Death -> Rebirth)
+  lifecycleMode: MindLifecycleMode;
+  lifeProgress: number;
+  lifeAutoPlay: boolean;
+  lifeDuration: number;
+  enableRebirth: boolean;
+  deathStyle: MindDeathStyle;
+  lifePeakActivity: number;
+  lifeTwilightFloor: number;
+  randomizePeakPerLife: boolean;
+  manualGrowth: number;
+  manualActivity: number;
+  manualAging: number;
 }
 
 export interface ThinkingMindOptions extends Partial<MindParams> {
@@ -76,6 +111,8 @@ export interface ThinkingMindOptions extends Partial<MindParams> {
   pixelRatioCap?: number;
   /** Optional callback invoked whenever the active form mode changes. */
   onModeChange?: (mode: MindFormMode) => void;
+  /** Optional callback invoked as lifecycle evolution state updates. */
+  onLifecycleUpdate?: (state: LifecycleSnapshot) => void;
 }
 
 export const DEFAULT_MIND_PARAMS: MindParams = {
@@ -126,4 +163,17 @@ export const DEFAULT_MIND_PARAMS: MindParams = {
   exposure: 1.06,
   autoRotate: true,
   autoRotateSpeed: 0.34,
+
+  lifecycleMode: 'off',
+  lifeProgress: 0.384,
+  lifeAutoPlay: false,
+  lifeDuration: 50,
+  enableRebirth: true,
+  deathStyle: 'dissolve',
+  lifePeakActivity: 1.35,
+  lifeTwilightFloor: 0.22,
+  randomizePeakPerLife: true,
+  manualGrowth: 1.0,
+  manualActivity: 1.0,
+  manualAging: 0.0,
 };

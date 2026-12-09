@@ -3,13 +3,23 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
-import { SeededRandom } from './math/random';
+import { SeededRandom, clamp } from './math/random';
+import {
+  buildLifecycleSnapshot,
+  evaluateLifecycleState,
+  REBIRTH_IGNITE_START,
+  REBIRTH_RESEED_POINT,
+  rollGenerationPeakActivity,
+} from './mind/lifecycle';
 import { NeuralMind } from './mind/neuralMind';
 import { SmoothBloomPass } from './postprocessing/SmoothBloomPass';
 import {
   ColorTheme,
   DEFAULT_MIND_PARAMS,
+  LifecycleSnapshot,
+  MindDeathStyle,
   MindFormMode,
+  MindLifecycleMode,
   MindParams,
   ThinkingMindOptions,
 } from './types';
@@ -61,6 +71,10 @@ export class ThinkingMindScene {
   private enableControls: boolean;
   private enableDoubleClickBurst: boolean;
   private onModeChange?: (mode: MindFormMode) => void;
+  private onLifecycleUpdate?: (state: LifecycleSnapshot) => void;
+  private generation = 1;
+  private reseededThisCycle = false;
+  private lastLifecycleKey = '';
 
   private _mind: NeuralMind | null = null;
   private lastFormMode: MindFormMode;
@@ -93,6 +107,7 @@ export class ThinkingMindScene {
     this.enableControls = options.enableControls ?? true;
     this.enableDoubleClickBurst = options.enableDoubleClickBurst ?? true;
     this.onModeChange = options.onModeChange;
+    this.onLifecycleUpdate = options.onLifecycleUpdate;
 
     const isTransparent = options.background === null;
     const width = Math.max(1, container.clientWidth || window.innerWidth);
@@ -177,6 +192,7 @@ export class ThinkingMindScene {
     this.renderer.domElement.addEventListener('pointerleave', this.onPointerLeave);
 
     this.onModeChange?.(this.params.formMode);
+    this.emitLifecycleUpdate(true);
     this.animate();
   }
 
@@ -328,6 +344,122 @@ export class ThinkingMindScene {
     this.rebuildMind();
   }
 
+  /** Switch lifecycle mode: `'off'` (constant prime), `'timeline'` (birth->death->rebirth), or `'manual'` (decoupled sliders). */
+  public setLifecycleMode(mode: MindLifecycleMode): void {
+    this.params.lifecycleMode = mode;
+    if (mode !== 'timeline') {
+      this.params.lifeAutoPlay = false;
+    }
+    this.syncRenderParams(false);
+    this.emitLifecycleUpdate(true);
+  }
+
+  /** Jump directly to a normalized lifecycle progress `0..1` (automatically switches to `'timeline'` if currently `'off'`). */
+  public setLifeProgress(progress: number): void {
+    const p = clamp(progress, 0, 1);
+    if (this.params.lifecycleMode === 'off') {
+      this.params.lifecycleMode = 'timeline';
+    }
+    const jumpedFar = Math.abs(p - this.params.lifeProgress) > 0.14;
+    this.params.lifeProgress = p;
+    if (p < REBIRTH_RESEED_POINT) {
+      this.reseededThisCycle = false;
+    }
+    if (jumpedFar) {
+      this._mind?.clearPulses();
+    }
+    this.syncRenderParams(false);
+    this.emitLifecycleUpdate(true);
+  }
+
+  /** Start or resume timeline playback through birth, growth, prime, twilight, death, and optional rebirth. */
+  public playLifecycle(): void {
+    this.params.lifecycleMode = 'timeline';
+    if (this.params.lifeProgress >= 0.992 && !this.params.enableRebirth) {
+      this.params.lifeProgress = 0;
+      this.reseededThisCycle = false;
+      this._mind?.clearPulses();
+    }
+    this.params.lifeAutoPlay = true;
+    this.emitLifecycleUpdate(true);
+  }
+
+  /** Pause timeline playback while keeping the scene alive and interactive at the current stage. */
+  public pauseLifecycle(): void {
+    this.params.lifeAutoPlay = false;
+    this.emitLifecycleUpdate(true);
+  }
+
+  /** Choose the visual metaphor for twilight & death (`'dissolve'` | `'fade'` | `'collapse'`). */
+  public setDeathStyle(style: MindDeathStyle): void {
+    this.params.deathStyle = style;
+    this.syncRenderParams(false);
+    this.emitLifecycleUpdate(true);
+  }
+
+  /**
+   * Trigger a fresh rebirth into a new generation (`generation + 1`), optionally with a new neural topology seed
+   * and a fresh lifetime peak-activity temperament (when `randomizePeakPerLife` is enabled).
+   */
+  public rebirth(randomizeSeed = true): void {
+    this.generation += 1;
+    if (randomizeSeed) {
+      this.params.seed = (((this.params.seed * 1664525 + 1013904223) >>> 0) % 99999) + 1;
+    }
+    if (this.params.randomizePeakPerLife) {
+      this.params.lifePeakActivity = rollGenerationPeakActivity(
+        this.params.seed,
+        this.generation,
+        this.params.lifePeakActivity
+      );
+    }
+    this.params.lifecycleMode = 'timeline';
+    if (this.params.enableRebirth) {
+      this.params.lifeProgress = REBIRTH_IGNITE_START;
+      this.reseededThisCycle = true;
+    } else {
+      this.params.lifeProgress = 0;
+      this.reseededThisCycle = false;
+    }
+    this.params.lifeAutoPlay = true;
+    this.rebuildMind();
+    this.emitLifecycleUpdate(true);
+  }
+
+  /** Return a snapshot of the current lifecycle stage, curves, active node count, and generation counter. */
+  public getLifecycleState(): LifecycleSnapshot {
+    const lc = this._mind
+      ? this._mind.getLifecycleEval()
+      : evaluateLifecycleState(this.params);
+    const totalNodes = this._mind ? this._mind.getTotalNodeCount() : this.params.nodeCount;
+    const activeNodes = this._mind ? this._mind.getActiveNodeCount() : totalNodes;
+    return buildLifecycleSnapshot(this.params, lc, this.generation, activeNodes, totalNodes);
+  }
+
+  private emitLifecycleUpdate(force = false): void {
+    if (!this.onLifecycleUpdate) return;
+    const snap = this.getLifecycleState();
+    const key = [
+      snap.mode,
+      snap.stage,
+      Math.round(snap.progress * 1000),
+      Math.round(snap.growth * 200),
+      Math.round(snap.activity * 200),
+      Math.round(snap.peakActivity * 100),
+      Math.round(snap.aging * 200),
+      snap.activeNodes,
+      snap.totalNodes,
+      snap.deathStyle,
+      snap.autoPlay ? 1 : 0,
+      snap.enableRebirth ? 1 : 0,
+      snap.generation,
+    ].join('|');
+    if (force || key !== this.lastLifecycleKey) {
+      this.lastLifecycleKey = key;
+      this.onLifecycleUpdate(snap);
+    }
+  }
+
   /**
    * High-level ergonomic parameter update: automatically decides whether a geometry
    * rebuild, recolor, or instant uniform sync is needed.
@@ -352,6 +484,7 @@ export class ThinkingMindScene {
       this.rebuildMind();
     }
     this.syncRenderParams(needsRecolor);
+    this.emitLifecycleUpdate(false);
   }
 
   private applyFormModeCamera(mode: MindFormMode): void {
@@ -485,8 +618,58 @@ export class ThinkingMindScene {
     }
 
     this.controls.update();
+
+    // Advance automated lifecycle evolution & seamless void rebirth re-seeding
+    if (this.params.lifecycleMode === 'timeline' && this.params.lifeAutoPlay) {
+      const safeDt = Math.min(0.05, Math.max(0, dt));
+      const duration = Math.max(5, this.params.lifeDuration);
+      const prevProgress = this.params.lifeProgress;
+      let nextProgress = prevProgress + safeDt / duration;
+
+      if (this.params.enableRebirth) {
+        if (
+          !this.reseededThisCycle &&
+          prevProgress < REBIRTH_RESEED_POINT &&
+          nextProgress >= REBIRTH_RESEED_POINT
+        ) {
+          this.reseededThisCycle = true;
+          this.generation += 1;
+          this.params.seed = (((this.params.seed * 1664525 + 1013904223) >>> 0) % 99999) + 1;
+          if (this.params.randomizePeakPerLife) {
+            this.params.lifePeakActivity = rollGenerationPeakActivity(
+              this.params.seed,
+              this.generation,
+              this.params.lifePeakActivity
+            );
+          }
+          this.params.lifeProgress = nextProgress;
+          this.rebuildMind();
+        }
+        if (nextProgress >= 1.0) {
+          nextProgress = nextProgress % 1.0;
+          this.reseededThisCycle = false;
+        }
+        this.params.lifeProgress = nextProgress;
+      } else {
+        if (nextProgress >= 1.0) {
+          this.params.lifeProgress = 1.0;
+          this.params.lifeAutoPlay = false;
+        } else {
+          this.params.lifeProgress = nextProgress;
+        }
+      }
+    }
+
     const mouseTarget = this.computeMouseWorldTarget();
     this._mind?.update(elapsed, dt, this.camera, mouseTarget);
+
+    if (this._mind) {
+      const lc = this._mind.getLifecycleEval();
+      this.bloomPass.strength = this.params.bloomStrength * lc.bloomScale;
+      this.controls.autoRotateSpeed = this.params.autoRotateSpeed * lc.autoRotateScale;
+    }
+
+    this.emitLifecycleUpdate(false);
     this.composer.render();
   };
 

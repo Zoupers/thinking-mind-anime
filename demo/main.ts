@@ -1,6 +1,6 @@
 import './style.css';
-import { createThinkingMind, MindFormMode } from '../src/index';
-import { setupDemoGui } from './ui';
+import { createThinkingMind, LifecycleSnapshot, MindFormMode } from '../src/index';
+import { DemoUiHandle, setupDemoGui } from './ui';
 
 const container = document.getElementById('app');
 if (!container) {
@@ -22,14 +22,28 @@ function updateHudForMode(mode: MindFormMode): void {
   if (hintEl) {
     hintEl.textContent =
       mode === 'plane2d'
-        ? '移动鼠标引力互动 · 滚轮缩放 · 右键平移 · 双击触发彗星脉冲 · 右上角实时调参'
-        : '左键旋转 · 滚轮缩放 · 移动鼠标引力互动 · 双击触发彗星脉冲 · 右上角实时调参';
+        ? '移动鼠标引力互动 · 滚轮缩放 · 双击触发彗星脉冲 · 底部演播一生周期 · Space 播放/暂停'
+        : '左键旋转 · 滚轮缩放 · 鼠标引力互动 · 双击脉冲爆发 · 底部演播生老病死与轮回 · Space 播放/暂停';
   }
 }
 
+let uiHandle: DemoUiHandle | null = null;
+
 const mindScene = createThinkingMind(container, {
   formMode: 'brain',
+  lifecycleMode: 'timeline',
+  lifeProgress: 0.012,
+  lifeAutoPlay: true,
+  lifeDuration: 50,
+  enableRebirth: true,
+  deathStyle: 'dissolve',
+  lifePeakActivity: 1.38,
+  randomizePeakPerLife: true,
+  manualActivity: 1.35,
   onModeChange: updateHudForMode,
+  onLifecycleUpdate: (snap: LifecycleSnapshot) => {
+    uiHandle?.syncLifecycle(snap);
+  },
 });
 
-setupDemoGui(mindScene);
+uiHandle = setupDemoGui(mindScene);

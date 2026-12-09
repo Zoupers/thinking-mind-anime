@@ -2,14 +2,20 @@ import * as THREE from 'three';
 import { buildStableDelaunayEdges } from '../math/delaunay2d';
 import { clamp, NoiseField, SeededRandom, smoothstep } from '../math/random';
 import { ColorTheme, MindParams } from '../types';
+import { createLifecycleEval, evaluateLifecycleState, LifecycleEval } from './lifecycle';
 
 interface MindNode {
+  embryoPos: THREE.Vector3;
   basePos: THREE.Vector3;
   livePos: THREE.Vector3;
   gravityOffset: THREE.Vector3;
+  driftDir: THREE.Vector3;
   normPos: THREE.Vector3;
   radialDepth: number;
   seed: number;
+  birthOrder: number;
+  deathOrder: number;
+  vitality: number;
   phaseX: number;
   phaseY: number;
   phaseZ: number;
@@ -37,12 +43,12 @@ interface ActivePulse {
 }
 
 const MAX_EDGES = 6500;
-const MAX_PULSES = 120;
+const MAX_PULSES = 220;
 const MAX_HISTORY_NODES = 7;
 
 // Pre-allocated capacity for silky camera-facing tapered comet ribbons
-const MAX_RIBBON_VERTS = 9000;
-const MAX_RIBBON_INDICES = 24000;
+const MAX_RIBBON_VERTS = 16000;
+const MAX_RIBBON_INDICES = 42000;
 const TRAIL_POOL_CAP = 128;
 
 function getSafePixelRatio(): number {
@@ -223,8 +229,21 @@ export class NeuralMind {
   private nodePositions: Float32Array;
   private nodeColors: Float32Array;
   private nodeExcite: Float32Array;
+  private nodeVitality: Float32Array;
   private nodeGeo: THREE.BufferGeometry;
   private nodeMat: THREE.ShaderMaterial;
+
+  private lifecycleEval: LifecycleEval = createLifecycleEval();
+  private aliveIndices: Int32Array;
+  private aliveCount = 0;
+  private visibleNodeCount = 0;
+  private prevBirthThresh = -1;
+  private surgeAccum = 0;
+  private baseAuraScale = 1;
+  private wavePhase = 0;
+  private breathPhase = 0;
+  private twinklePhase = 0;
+  private dustPhase = 0;
 
   private linePositions: Float32Array;
   private lineColors: Float32Array;
@@ -286,10 +305,12 @@ export class NeuralMind {
     const noise = new NoiseField(params.seed + 8831);
 
     this.populateNodes(params, noise);
+    this.normalizeNodeOrders();
 
     const nCount = this.nodes.length;
     this.connCounts = new Uint8Array(nCount);
     this.adjacency = Array.from({ length: nCount }, () => []);
+    this.aliveIndices = new Int32Array(nCount);
 
     // Build stable, zero-crossing, acute-free 2D Delaunay mesh for plane2d mode
     if (params.formMode === 'plane2d') {
@@ -308,6 +329,7 @@ export class NeuralMind {
     this.nodePositions = new Float32Array(nCount * 3);
     this.nodeColors = new Float32Array(nCount * 3);
     this.nodeExcite = new Float32Array(nCount);
+    this.nodeVitality = new Float32Array(nCount);
     const nodeSizes = new Float32Array(nCount);
     const nodeSeeds = new Float32Array(nCount);
 
@@ -319,6 +341,7 @@ export class NeuralMind {
       this.nodeColors[i * 3] = n.baseColor.r;
       this.nodeColors[i * 3 + 1] = n.baseColor.g;
       this.nodeColors[i * 3 + 2] = n.baseColor.b;
+      this.nodeVitality[i] = 1.0;
       nodeSizes[i] = n.size;
       nodeSeeds[i] = n.seed;
     }
@@ -329,18 +352,24 @@ export class NeuralMind {
     this.nodeGeo.setAttribute('aSize', new THREE.BufferAttribute(nodeSizes, 1));
     this.nodeGeo.setAttribute('aSeed', new THREE.BufferAttribute(nodeSeeds, 1));
     this.nodeGeo.setAttribute('aExcite', new THREE.BufferAttribute(this.nodeExcite, 1));
+    this.nodeGeo.setAttribute('aVitality', new THREE.BufferAttribute(this.nodeVitality, 1));
 
     this.nodeMat = new THREE.ShaderMaterial({
       uniforms: {
         uTime: { value: 0 },
         uPixelRatio: { value: getSafePixelRatio() },
         uSizeScale: { value: params.nodeSize },
+        uBrightness: { value: 1.0 },
+        uDesaturate: { value: 0.0 },
+        uYouthTint: { value: 0.0 },
+        uTwilightTint: { value: 0.0 },
       },
       vertexShader: /* glsl */ `
         attribute vec3 aColor;
         attribute float aSize;
         attribute float aSeed;
         attribute float aExcite;
+        attribute float aVitality;
 
         uniform float uTime;
         uniform float uPixelRatio;
@@ -349,21 +378,35 @@ export class NeuralMind {
         varying vec3 vColor;
         varying float vTwinkle;
         varying float vExcite;
+        varying float vVitality;
 
         void main() {
           vColor = aColor;
           vExcite = aExcite;
+          vVitality = aVitality;
+          if (aVitality <= 0.002) {
+            gl_PointSize = 0.0;
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            return;
+          }
           vTwinkle = 0.72 + 0.28 * sin(uTime * (1.3 + aSeed * 1.9) + aSeed * 23.7);
           vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+          float lifeScale = 0.36 + 0.64 * smoothstep(0.0, 0.45, aVitality);
           float pulseGrow = 1.0 + aExcite * 0.92;
-          gl_PointSize = aSize * uSizeScale * pulseGrow * uPixelRatio * (18.5 / max(1.0, -mvPos.z));
+          gl_PointSize = aSize * uSizeScale * lifeScale * pulseGrow * uPixelRatio * (18.5 / max(1.0, -mvPos.z));
           gl_Position = projectionMatrix * mvPos;
         }
       `,
       fragmentShader: /* glsl */ `
+        uniform float uBrightness;
+        uniform float uDesaturate;
+        uniform float uYouthTint;
+        uniform float uTwilightTint;
+
         varying vec3 vColor;
         varying float vTwinkle;
         varying float vExcite;
+        varying float vVitality;
 
         void main() {
           vec2 uv = gl_PointCoord - 0.5;
@@ -372,9 +415,15 @@ export class NeuralMind {
 
           float core = exp(-d * d * 28.0);
           float halo = smoothstep(0.5, 0.0, d);
-          float alpha = (core * 0.96 + halo * halo * 0.50) * (vTwinkle + vExcite * 0.65);
-          vec3 col = mix(vColor, vec3(1.0, 0.98, 0.92), clamp(core * 0.62 + vExcite * 0.48, 0.0, 1.0));
-          col *= 1.0 + vExcite * 0.9;
+          float alpha = (core * 0.96 + halo * halo * 0.50) * (vTwinkle + vExcite * 0.65) * vVitality * uBrightness;
+          vec3 baseCol = vColor;
+          baseCol = mix(baseCol, vec3(0.68, 0.98, 0.94), uYouthTint * 0.48);
+          float lum = dot(baseCol, vec3(0.299, 0.587, 0.114));
+          baseCol = mix(baseCol, vec3(lum), uDesaturate);
+          baseCol = mix(baseCol, vec3(0.42, 0.54, 0.74) * (0.45 + 0.55 * lum), uTwilightTint * 0.58);
+
+          vec3 col = mix(baseCol, vec3(1.0, 0.98, 0.92), clamp(core * 0.62 + vExcite * 0.48, 0.0, 1.0));
+          col *= (1.0 + vExcite * 0.9) * mix(0.62, 1.0, vVitality) * max(0.35, uBrightness);
           gl_FragColor = vec4(col, clamp(alpha, 0.0, 1.0));
         }
       `,
@@ -401,6 +450,9 @@ export class NeuralMind {
     this.lineMat = new THREE.ShaderMaterial({
       uniforms: {
         uOpacity: { value: params.lineOpacity },
+        uDesaturate: { value: 0.0 },
+        uYouthTint: { value: 0.0 },
+        uTwilightTint: { value: 0.0 },
       },
       vertexShader: /* glsl */ `
         attribute vec3 aColor;
@@ -416,11 +468,18 @@ export class NeuralMind {
       `,
       fragmentShader: /* glsl */ `
         uniform float uOpacity;
+        uniform float uDesaturate;
+        uniform float uYouthTint;
+        uniform float uTwilightTint;
         varying vec3 vColor;
         varying float vAlpha;
 
         void main() {
-          gl_FragColor = vec4(vColor, clamp(vAlpha * uOpacity, 0.0, 1.0));
+          vec3 col = mix(vColor, vec3(0.66, 0.96, 0.92), uYouthTint * 0.42);
+          float lum = dot(col, vec3(0.299, 0.587, 0.114));
+          col = mix(col, vec3(lum), uDesaturate);
+          col = mix(col, vec3(0.38, 0.50, 0.72) * (0.42 + 0.58 * lum), uTwilightTint * 0.60);
+          gl_FragColor = vec4(col, clamp(vAlpha * uOpacity, 0.0, 1.0));
         }
       `,
       transparent: true,
@@ -452,6 +511,7 @@ export class NeuralMind {
     this.ribbonMat = new THREE.ShaderMaterial({
       uniforms: {
         uIntensity: { value: params.pulseIntensity },
+        uDesaturate: { value: 0.0 },
       },
       vertexShader: /* glsl */ `
         attribute vec3 aColor;
@@ -474,6 +534,7 @@ export class NeuralMind {
       `,
       fragmentShader: /* glsl */ `
         uniform float uIntensity;
+        uniform float uDesaturate;
 
         varying vec3 vColor;
         varying float vAlong;
@@ -502,7 +563,10 @@ export class NeuralMind {
           // Blazing white-hot head -> rich pulse hue -> wispy vanishing tail
           vec3 whiteHot = vec3(1.0, 0.99, 0.94);
           float hotMix = pow(max(0.0, 1.0 - vAlong), 4.0) * (0.38 + 0.62 * coreSpine);
-          vec3 col = mix(vColor, whiteHot, clamp(hotMix, 0.0, 0.90));
+          vec3 baseCol = vColor;
+          float lum = dot(baseCol, vec3(0.299, 0.587, 0.114));
+          baseCol = mix(baseCol, mix(vec3(lum), vec3(0.76, 0.84, 0.96) * lum, 0.45), uDesaturate * 0.72);
+          vec3 col = mix(baseCol, whiteHot, clamp(hotMix, 0.0, 0.90));
 
           gl_FragColor = vec4(col * uIntensity, clamp(alpha * uIntensity, 0.0, 1.0));
         }
@@ -532,6 +596,7 @@ export class NeuralMind {
       uniforms: {
         uPixelRatio: { value: getSafePixelRatio() },
         uIntensity: { value: params.pulseIntensity },
+        uDesaturate: { value: 0.0 },
       },
       vertexShader: /* glsl */ `
         attribute vec3 aColor;
@@ -548,6 +613,7 @@ export class NeuralMind {
       `,
       fragmentShader: /* glsl */ `
         uniform float uIntensity;
+        uniform float uDesaturate;
         varying vec3 vColor;
 
         void main() {
@@ -556,8 +622,10 @@ export class NeuralMind {
           if (d > 0.5) discard;
           float core = exp(-d * d * 26.0);
           float halo = smoothstep(0.5, 0.0, d);
-          vec3 col = mix(vColor, vec3(1.0, 0.99, 0.95), core * 0.88) * uIntensity;
-          float alpha = core * 0.98 + halo * halo * 0.48;
+          float lum = dot(vColor, vec3(0.299, 0.587, 0.114));
+          vec3 baseCol = mix(vColor, vec3(0.78, 0.86, 0.98) * lum, uDesaturate * 0.65);
+          vec3 col = mix(baseCol, vec3(1.0, 0.99, 0.95), core * 0.88) * uIntensity;
+          float alpha = (core * 0.98 + halo * halo * 0.48) * min(1.0, uIntensity * 1.15);
           gl_FragColor = vec4(col, clamp(alpha, 0.0, 1.0));
         }
       `,
@@ -584,6 +652,8 @@ export class NeuralMind {
         uIntensity: { value: params.innerCoreGlow },
         uColorInner: { value: new THREE.Color('#18d99a') },
         uColorOuter: { value: new THREE.Color('#5a48cc') },
+        uDesaturate: { value: 0.0 },
+        uRebirthGlow: { value: 0.0 },
       },
       vertexShader: /* glsl */ `
         varying vec2 vUv;
@@ -597,6 +667,8 @@ export class NeuralMind {
         uniform float uIntensity;
         uniform vec3 uColorInner;
         uniform vec3 uColorOuter;
+        uniform float uDesaturate;
+        uniform float uRebirthGlow;
         varying vec2 vUv;
 
         void main() {
@@ -608,6 +680,9 @@ export class NeuralMind {
           float inner = exp(-r * r * 6.5);
           float outer = pow(max(0.0, 1.0 - r), 2.5);
           vec3 col = mix(uColorOuter, uColorInner, clamp(inner * 1.4, 0.0, 1.0));
+          float lum = dot(col, vec3(0.299, 0.587, 0.114));
+          col = mix(col, vec3(0.45, 0.56, 0.76) * lum, uDesaturate * 0.75);
+          col = mix(col, vec3(0.62, 0.99, 0.92), uRebirthGlow * 0.75);
           float alpha = (inner * 0.28 + outer * 0.14) * breath * uIntensity;
           gl_FragColor = vec4(col * alpha, clamp(alpha, 0.0, 1.0));
         }
@@ -618,13 +693,13 @@ export class NeuralMind {
     });
 
     this.auraMesh = new THREE.Mesh(this.auraGeo, this.auraMat);
-    const auraScale =
+    this.baseAuraScale =
       params.formMode === 'plane2d'
         ? 16.5
         : params.formMode === 'sphere'
           ? params.sphereRadius * 1.95
           : Math.max(params.scaleX, params.scaleZ) * 1.55;
-    this.auraMesh.scale.setScalar(auraScale);
+    this.auraMesh.scale.setScalar(this.baseAuraScale);
     if (params.formMode === 'plane2d') {
       this.auraMesh.position.z = -0.3;
     }
@@ -632,7 +707,9 @@ export class NeuralMind {
 
     this.updateAuraThemeColors();
     this.update(0, 0.016, new THREE.PerspectiveCamera(), null);
-    this.triggerThoughtBurst(6);
+    if (this.lifecycleEval.pulseRateScale > 0.15) {
+      this.triggerThoughtBurst(6);
+    }
   }
 
   private populateNodes(params: MindParams, noise: NoiseField): void {
@@ -720,6 +797,7 @@ export class NeuralMind {
       for (let i = 0; i < raw2D.length; i++) {
         const { x, y } = raw2D[i];
         const pos = new THREE.Vector3(x, y, 0);
+        const embryoPos = new THREE.Vector3(x * 0.86, y * 0.86, 0);
         const normPos = new THREE.Vector3(clamp(x / halfW, -1, 1), clamp(y / halfH, -1, 1), 0);
         const radialDepth = clamp(Math.hypot(normPos.x, normPos.y), 0, 1);
         const seed = this.rng.next();
@@ -732,13 +810,29 @@ export class NeuralMind {
           new THREE.Color()
         );
 
+        const len2 = Math.hypot(x, y);
+        const rx = len2 > 1e-4 ? x / len2 : Math.cos(seed * Math.PI * 2);
+        const ry = len2 > 1e-4 ? y / len2 : Math.sin(seed * Math.PI * 2);
+        const driftDir = new THREE.Vector3(
+          rx + this.rng.range(-0.28, 0.28),
+          ry + this.rng.range(-0.28, 0.28),
+          0
+        ).normalize();
+        const birthOrder = clamp(radialDepth * 0.78 + this.rng.next() * 0.26 - 0.06, 0, 1);
+        const deathOrder = clamp((1.0 - radialDepth) * 0.72 + this.rng.next() * 0.3, 0, 1);
+
         this.nodes.push({
+          embryoPos,
           basePos: pos.clone(),
           livePos: pos,
           gravityOffset: new THREE.Vector3(),
+          driftDir,
           normPos,
           radialDepth,
           seed,
+          birthOrder,
+          deathOrder,
+          vitality: 1,
           phaseX: this.rng.range(0, Math.PI * 2),
           phaseY: this.rng.range(0, Math.PI * 2),
           phaseZ: 0,
@@ -769,6 +863,7 @@ export class NeuralMind {
 
         const rFrac = 0.91 + 0.11 * Math.pow(this.rng.next(), 0.6);
         const pos = new THREE.Vector3(ux * R * rFrac, uy * R * rFrac, uz * R * rFrac);
+        const embryoPos = pos.clone().multiplyScalar(0.86 + this.rng.range(-0.06, 0.06));
         const normPos = new THREE.Vector3(ux * rFrac, uy * rFrac, uz * rFrac);
 
         const seed = this.rng.next();
@@ -781,13 +876,26 @@ export class NeuralMind {
           new THREE.Color()
         );
 
+        const driftDir = new THREE.Vector3(
+          ux + this.rng.range(-0.28, 0.28),
+          uy + 0.36 + this.rng.range(-0.22, 0.25),
+          uz + this.rng.range(-0.28, 0.28)
+        ).normalize();
+        const birthOrder = clamp(0.26 + (uy * 0.5 + 0.5) * 0.18 + this.rng.next() * 0.56, 0.22, 1);
+        const deathOrder = clamp((1.0 - (uy * 0.5 + 0.5)) * 0.18 + this.rng.next() * 0.54, 0, 0.72);
+
         this.nodes.push({
+          embryoPos,
           basePos: pos.clone(),
           livePos: pos,
           gravityOffset: new THREE.Vector3(),
+          driftDir,
           normPos,
           radialDepth: rFrac,
           seed,
+          birthOrder,
+          deathOrder,
+          vitality: 1,
           phaseX: this.rng.range(0, Math.PI * 2),
           phaseY: this.rng.range(0, Math.PI * 2),
           phaseZ: this.rng.range(0, Math.PI * 2),
@@ -811,6 +919,7 @@ export class NeuralMind {
 
         const rFrac = 0.14 + 0.68 * Math.pow(this.rng.next(), 0.55);
         const pos = new THREE.Vector3(ux * R * rFrac, uy * R * rFrac, uz * R * rFrac);
+        const embryoPos = pos.clone().multiplyScalar(0.88);
         const normPos = new THREE.Vector3(ux * rFrac, uy * rFrac, uz * rFrac);
 
         const seed = this.rng.next();
@@ -823,13 +932,26 @@ export class NeuralMind {
           new THREE.Color()
         );
 
+        const driftDir = new THREE.Vector3(
+          ux + this.rng.range(-0.32, 0.32),
+          uy + 0.42 + this.rng.range(-0.22, 0.25),
+          uz + this.rng.range(-0.32, 0.32)
+        ).normalize();
+        const birthOrder = clamp((rFrac - 0.14) * 0.52 + this.rng.next() * 0.16, 0, 0.62);
+        const deathOrder = clamp(0.48 + (1.0 - rFrac) * 0.34 + this.rng.next() * 0.24, 0.45, 1);
+
         this.nodes.push({
+          embryoPos,
           basePos: pos.clone(),
           livePos: pos,
           gravityOffset: new THREE.Vector3(),
+          driftDir,
           normPos,
           radialDepth: rFrac,
           seed,
+          birthOrder,
+          deathOrder,
+          vitality: 1,
           phaseX: this.rng.range(0, Math.PI * 2),
           phaseY: this.rng.range(0, Math.PI * 2),
           phaseZ: this.rng.range(0, Math.PI * 2),
@@ -844,7 +966,8 @@ export class NeuralMind {
       return;
     }
 
-    // Brain mode
+    // Brain mode: embryonic smooth neural vesicle morphs into sculpted双半球 cortex with gyri folds
+    const avgBrainR = (params.scaleX + params.scaleY + params.scaleZ) / 3;
     for (let i = 0; i < outerCount; i++) {
       const u = (i + 0.5) / Math.max(1, outerCount);
       const uy = 1.0 - 2.0 * u;
@@ -855,6 +978,11 @@ export class NeuralMind {
 
       const rFrac = 0.87 + 0.15 * Math.pow(this.rng.next(), 0.55);
       const { pos, normPos } = sculptBrainPoint(ux, uy, uz, rFrac, params, noise);
+      const embryoPos = new THREE.Vector3(
+        ux * rFrac * avgBrainR * 0.92,
+        uy * rFrac * avgBrainR * 0.84,
+        uz * rFrac * avgBrainR * 1.0
+      );
 
       const seed = this.rng.next();
       const baseColor = evaluateNodeColor(
@@ -866,13 +994,30 @@ export class NeuralMind {
         new THREE.Color()
       );
 
+      const driftDir = new THREE.Vector3(
+        ux + this.rng.range(-0.28, 0.28),
+        uy + 0.42 + this.rng.range(-0.2, 0.26),
+        uz + this.rng.range(-0.28, 0.28)
+      ).normalize();
+      const birthOrder = clamp(0.28 + (normPos.y * 0.5 + 0.5) * 0.22 + this.rng.next() * 0.5, 0.22, 1);
+      const deathOrder = clamp(
+        (1.0 - (normPos.y * 0.5 + 0.5)) * 0.18 + this.rng.next() * 0.54,
+        0,
+        0.72
+      );
+
       this.nodes.push({
+        embryoPos,
         basePos: pos.clone(),
         livePos: pos,
         gravityOffset: new THREE.Vector3(),
+        driftDir,
         normPos,
         radialDepth: rFrac,
         seed,
+        birthOrder,
+        deathOrder,
+        vitality: 1,
         phaseX: this.rng.range(0, Math.PI * 2),
         phaseY: this.rng.range(0, Math.PI * 2),
         phaseZ: this.rng.range(0, Math.PI * 2),
@@ -896,6 +1041,11 @@ export class NeuralMind {
 
       const rFrac = 0.14 + 0.64 * Math.pow(this.rng.next(), 0.55);
       const { pos, normPos } = sculptBrainPoint(ux, uy, uz, rFrac, params, noise);
+      const embryoPos = new THREE.Vector3(
+        ux * rFrac * avgBrainR * 0.92,
+        uy * rFrac * avgBrainR * 0.84,
+        uz * rFrac * avgBrainR * 1.0
+      );
 
       const seed = this.rng.next();
       const baseColor = evaluateNodeColor(
@@ -907,13 +1057,26 @@ export class NeuralMind {
         new THREE.Color()
       );
 
+      const driftDir = new THREE.Vector3(
+        ux + this.rng.range(-0.34, 0.34),
+        uy + 0.45 + this.rng.range(-0.22, 0.26),
+        uz + this.rng.range(-0.34, 0.34)
+      ).normalize();
+      const birthOrder = clamp((rFrac - 0.14) * 0.52 + this.rng.next() * 0.16, 0, 0.62);
+      const deathOrder = clamp(0.48 + (1.0 - rFrac) * 0.34 + this.rng.next() * 0.24, 0.45, 1);
+
       this.nodes.push({
+        embryoPos,
         basePos: pos.clone(),
         livePos: pos,
         gravityOffset: new THREE.Vector3(),
+        driftDir,
         normPos,
         radialDepth: rFrac,
         seed,
+        birthOrder,
+        deathOrder,
+        vitality: 1,
         phaseX: this.rng.range(0, Math.PI * 2),
         phaseY: this.rng.range(0, Math.PI * 2),
         phaseZ: this.rng.range(0, Math.PI * 2),
@@ -924,6 +1087,24 @@ export class NeuralMind {
         excitation: 0,
         refractory: 0,
       });
+    }
+  }
+
+  private normalizeNodeOrders(): void {
+    const nCount = this.nodes.length;
+    if (nCount <= 1) return;
+    const invMax = 1.0 / (nCount - 1);
+
+    const birthIdx = Array.from({ length: nCount }, (_, i) => i);
+    birthIdx.sort((a, b) => this.nodes[a].birthOrder - this.nodes[b].birthOrder);
+    for (let rank = 0; rank < nCount; rank++) {
+      this.nodes[birthIdx[rank]].birthOrder = rank * invMax;
+    }
+
+    const deathIdx = Array.from({ length: nCount }, (_, i) => i);
+    deathIdx.sort((a, b) => this.nodes[a].deathOrder - this.nodes[b].deathOrder);
+    for (let rank = 0; rank < nCount; rank++) {
+      this.nodes[deathIdx[rank]].deathOrder = rank * invMax;
     }
   }
 
@@ -1012,6 +1193,13 @@ export class NeuralMind {
         uTime: { value: 0 },
         uPixelRatio: { value: getSafePixelRatio() },
         uFlat2D: { value: params.formMode === 'plane2d' ? 1.0 : 0.0 },
+        uScale: { value: 1.0 },
+        uAlphaScale: { value: 1.0 },
+        uDissolveOutward: { value: 0.0 },
+        uCollapsePull: { value: 0.0 },
+        uDesaturate: { value: 0.0 },
+        uYouthTint: { value: 0.0 },
+        uTwilightTint: { value: 0.0 },
       },
       vertexShader: /* glsl */ `
         attribute vec3 aColor;
@@ -1020,34 +1208,66 @@ export class NeuralMind {
         uniform float uTime;
         uniform float uPixelRatio;
         uniform float uFlat2D;
+        uniform float uScale;
+        uniform float uAlphaScale;
+        uniform float uDissolveOutward;
+        uniform float uCollapsePull;
 
         varying vec3 vColor;
         varying float vAlpha;
 
         void main() {
-          vec3 p = position;
+          vec3 p = position * uScale;
+          if (uFlat2D > 0.5) {
+            p.z = position.z;
+          }
+
+          if (uDissolveOutward > 0.001) {
+            vec3 radial = vec3(p.x, p.y, p.z * (1.0 - uFlat2D));
+            float rLen = max(0.001, length(radial));
+            vec3 outDir = radial / rLen;
+            outDir.y += 0.35 * (1.0 - uFlat2D);
+            p += normalize(outDir) * uDissolveOutward * (0.45 + aSeed * 0.9);
+            if (uFlat2D > 0.5) p.z = position.z;
+          }
+
+          if (uCollapsePull > 0.001) {
+            float pull = 1.0 - uCollapsePull * (0.52 + aSeed * 0.44);
+            p.x *= pull;
+            p.y *= pull;
+            if (uFlat2D < 0.5) p.z *= pull;
+          }
+
           float drift = uTime * (0.28 + aSeed * 0.42) + aSeed * 37.0;
-          p.x += sin(drift) * 0.10;
-          p.y += cos(drift * 0.85) * 0.08;
-          p.z += sin(drift * 1.15) * 0.10 * (1.0 - uFlat2D);
+          p.x += sin(drift) * 0.10 * (0.35 + 0.65 * uScale);
+          p.y += cos(drift * 0.85) * 0.08 * (0.35 + 0.65 * uScale);
+          p.z += sin(drift * 1.15) * 0.10 * (1.0 - uFlat2D) * (0.35 + 0.65 * uScale);
 
           vColor = aColor;
-          vAlpha = 0.20 + 0.44 * (0.5 + 0.5 * sin(uTime * (1.0 + aSeed * 2.1) + aSeed * 41.3));
+          vAlpha = (0.20 + 0.44 * (0.5 + 0.5 * sin(uTime * (1.0 + aSeed * 2.1) + aSeed * 41.3))) * uAlphaScale;
           vec4 mvPos = modelViewMatrix * vec4(p, 1.0);
-          gl_PointSize = aSize * uPixelRatio * (15.0 / max(1.0, -mvPos.z));
+          gl_PointSize = aSize * (0.55 + 0.45 * uScale) * uPixelRatio * (15.0 / max(1.0, -mvPos.z));
           gl_Position = projectionMatrix * mvPos;
         }
       `,
       fragmentShader: /* glsl */ `
+        uniform float uDesaturate;
+        uniform float uYouthTint;
+        uniform float uTwilightTint;
         varying vec3 vColor;
         varying float vAlpha;
 
         void main() {
+          if (vAlpha <= 0.002) discard;
           vec2 uv = gl_PointCoord - 0.5;
           float d = length(uv);
           if (d > 0.5) discard;
           float g = smoothstep(0.5, 0.0, d);
-          gl_FragColor = vec4(vColor, g * g * vAlpha);
+          vec3 col = mix(vColor, vec3(0.68, 0.98, 0.94), uYouthTint * 0.45);
+          float lum = dot(col, vec3(0.299, 0.587, 0.114));
+          col = mix(col, vec3(lum), uDesaturate);
+          col = mix(col, vec3(0.42, 0.54, 0.74) * (0.45 + 0.55 * lum), uTwilightTint * 0.58);
+          gl_FragColor = vec4(col, g * g * vAlpha);
         }
       `,
       transparent: true,
@@ -1114,6 +1334,24 @@ export class NeuralMind {
     return outLen;
   }
 
+  public getLifecycleEval(): Readonly<LifecycleEval> {
+    return this.lifecycleEval;
+  }
+
+  public getActiveNodeCount(): number {
+    return this.lifecycleEval.active ? this.visibleNodeCount : this.nodes.length;
+  }
+
+  public getTotalNodeCount(): number {
+    return this.nodes.length;
+  }
+
+  public clearPulses(): void {
+    this.pulses.length = 0;
+    this.pulseSpawnAccum = 0;
+    this.surgeAccum = 0;
+  }
+
   public syncParams(params: MindParams, recolor = false): void {
     this.params = params;
     this.lineMat.uniforms.uOpacity.value = params.lineOpacity;
@@ -1145,37 +1383,61 @@ export class NeuralMind {
   public triggerThoughtBurst(sparkCount = 8): void {
     const nCount = this.nodes.length;
     if (nCount === 0) return;
-    for (let k = 0; k < sparkCount; k++) {
-      const idx = Math.floor(this.rng.next() * nCount);
-      const isLong = k < Math.ceil(sparkCount * 0.5);
-      this.sparkNode(idx, isLong, 3);
+    if (this.lifecycleEval.active && this.aliveCount === 0) return;
+
+    const poolCount = this.lifecycleEval.active ? this.aliveCount : nCount;
+    const effectiveCount = this.lifecycleEval.active
+      ? Math.max(1, Math.min(sparkCount, Math.ceil(sparkCount * (0.3 + 0.7 * this.lifecycleEval.growth))))
+      : sparkCount;
+
+    for (let k = 0; k < effectiveCount; k++) {
+      const idx = this.lifecycleEval.active
+        ? this.aliveIndices[Math.floor(this.rng.next() * poolCount)]
+        : Math.floor(this.rng.next() * nCount);
+      const isLong =
+        k < Math.ceil(effectiveCount * 0.5) &&
+        (!this.lifecycleEval.active || this.lifecycleEval.activity > 0.25);
+      const splitBudget = this.lifecycleEval.active
+        ? this.lifecycleEval.pulseSplitScale > 0.2
+          ? 3
+          : 1
+        : 3;
+      this.sparkNode(idx, isLong, splitBudget);
     }
   }
 
   private sparkNode(nodeIdx: number, isLongPath: boolean, splitBudget: number): void {
     const node = this.nodes[nodeIdx];
     if (!node) return;
+    if (this.lifecycleEval.active && node.vitality < 0.2) return;
+    const lc = this.lifecycleEval;
+    const overdrive = Math.max(0, lc.activity - 0.85);
     node.excitation = 1.0;
-    node.refractory = 0.42;
+    node.refractory = 0.42 / (1.0 + overdrive * 0.65);
 
     const neighbors = this.adjacency[nodeIdx];
     if (!neighbors || neighbors.length === 0) return;
 
-    const fanout = isLongPath ? 1 : Math.min(2, neighbors.length);
+    const maxFanout = isLongPath ? 1 : overdrive > 0.35 ? 3 : lc.active && lc.activity < 0.35 ? 1 : 2;
+    const fanout = Math.min(maxFanout, neighbors.length);
     const chosen = new Set<number>();
 
     for (let f = 0; f < fanout; f++) {
       if (this.pulses.length >= MAX_PULSES) break;
       const targetIdx = neighbors[Math.floor(this.rng.next() * neighbors.length)];
       if (chosen.has(targetIdx)) continue;
+      const targetNode = this.nodes[targetIdx];
+      if (!targetNode || (lc.active && targetNode.vitality < 0.16)) continue;
       chosen.add(targetIdx);
 
       const speedMult = isLongPath ? this.params.longPulseSpeedMult : 1.0;
-      const speed = this.params.pulseSpeed * speedMult * this.rng.range(0.86, 1.18);
+      const speed =
+        this.params.pulseSpeed * speedMult * lc.pulseSpeedScale * this.rng.range(0.86, 1.18);
+      const hopsScale = lc.active ? 0.42 + 0.58 * lc.activity : 1.0;
       const hopsLeft = isLongPath
-        ? Math.floor(this.rng.range(9, 16))
-        : Math.floor(this.rng.range(3, 6));
-      const tailScale = isLongPath ? 1.5 : 0.92;
+        ? Math.max(2, Math.floor(this.rng.range(9, 16) * hopsScale))
+        : Math.max(1, Math.floor(this.rng.range(3, 6) * hopsScale));
+      const tailScale = (isLongPath ? 1.5 : 0.92) * lc.pulseTailScale;
       const col = isLongPath
         ? getLongPulseTint(this.params.colorTheme, node.baseColor)
         : node.baseColor.clone().lerp(this.tmpWhite, 0.32);
@@ -1188,7 +1450,7 @@ export class NeuralMind {
         hopsLeft,
         splitBudget,
         isLongPath,
-        tailMaxLen: this.params.pulseTailLength * tailScale,
+        tailMaxLen: Math.max(0.25, this.params.pulseTailLength * tailScale),
         history: [nodeIdx],
         color: col,
         draining: false,
@@ -1201,13 +1463,15 @@ export class NeuralMind {
     const arrived = pulse.toIdx;
     const arrivedNode = this.nodes[arrived];
     const fromNode = this.nodes[pulse.fromIdx];
-    if (!arrivedNode || !fromNode) {
+    const lc = this.lifecycleEval;
+    if (!arrivedNode || !fromNode || (lc.active && arrivedNode.vitality < 0.16)) {
       pulse.draining = true;
       return;
     }
 
+    const overdrive = Math.max(0, lc.activity - 0.85);
     arrivedNode.excitation = 1.0;
-    arrivedNode.refractory = 0.42;
+    arrivedNode.refractory = 0.42 / (1.0 + overdrive * 0.65);
 
     if (pulse.hopsLeft <= 0) {
       pulse.draining = true;
@@ -1237,7 +1501,7 @@ export class NeuralMind {
         continue;
       }
       const candNode = this.nodes[candIdx];
-      if (!candNode) continue;
+      if (!candNode || (lc.active && candNode.vitality < 0.18)) continue;
 
       this.tmpDirOut.subVectors(candNode.livePos, arrivedNode.livePos);
       if (this.tmpDirOut.lengthSq() > 1e-6) {
@@ -1271,12 +1535,14 @@ export class NeuralMind {
     pool.sort((a, b) => b.score - a.score);
     const primaryNext = pool[0].idx;
 
+    const effectiveSplitChance = clamp(this.params.pulseSplitChance * lc.pulseSplitScale, 0, 0.88);
+
     // Probabilistic synaptic branching split
     if (
       pulse.splitBudget > 0 &&
       scoredFresh.length >= 2 &&
       this.pulses.length < MAX_PULSES &&
-      this.rng.next() < this.params.pulseSplitChance
+      this.rng.next() < effectiveSplitChance
     ) {
       const forkPick =
         scoredFresh.length >= 3 && this.rng.next() < 0.45 ? scoredFresh[2].idx : scoredFresh[1].idx;
@@ -1285,11 +1551,11 @@ export class NeuralMind {
         fromIdx: arrived,
         toIdx: forkPick,
         progress: 0,
-        speed: this.params.pulseSpeed * this.rng.range(0.92, 1.22),
+        speed: this.params.pulseSpeed * lc.pulseSpeedScale * this.rng.range(0.92, 1.22),
         hopsLeft: Math.max(2, Math.min(5, pulse.hopsLeft - 1)),
         splitBudget: pulse.splitBudget - 1,
         isLongPath: false,
-        tailMaxLen: this.params.pulseTailLength * 0.88,
+        tailMaxLen: Math.max(0.25, this.params.pulseTailLength * 0.88 * lc.pulseTailScale),
         history: [pulse.fromIdx, arrived],
         color: arrivedNode.baseColor.clone().lerp(pulse.color, 0.55),
         draining: false,
@@ -1300,18 +1566,18 @@ export class NeuralMind {
         pulse.splitBudget >= 2 &&
         scoredFresh.length >= 3 &&
         this.pulses.length < MAX_PULSES &&
-        this.rng.next() < this.params.pulseSplitChance * 0.38
+        this.rng.next() < effectiveSplitChance * 0.38
       ) {
         const forkPick2 = forkPick === scoredFresh[1].idx ? scoredFresh[2].idx : scoredFresh[1].idx;
         this.pulses.push({
           fromIdx: arrived,
           toIdx: forkPick2,
           progress: 0,
-          speed: this.params.pulseSpeed * this.rng.range(0.88, 1.15),
+          speed: this.params.pulseSpeed * lc.pulseSpeedScale * this.rng.range(0.88, 1.15),
           hopsLeft: Math.max(2, Math.min(4, pulse.hopsLeft - 2)),
           splitBudget: pulse.splitBudget - 2,
           isLongPath: false,
-          tailMaxLen: this.params.pulseTailLength * 0.82,
+          tailMaxLen: Math.max(0.25, this.params.pulseTailLength * 0.82 * lc.pulseTailScale),
           history: [pulse.fromIdx, arrived],
           color: arrivedNode.baseColor.clone().lerp(this.tmpWhite, 0.35),
           draining: false,
@@ -1334,19 +1600,57 @@ export class NeuralMind {
   }
 
   public update(
-    elapsedTime: number,
+    _elapsedTime: number,
     dt: number,
     camera: THREE.Camera,
     mouseWorldTarget: THREE.Vector3 | null
   ): void {
     const safeDt = Math.min(0.05, Math.max(0.001, dt));
+    const lc = evaluateLifecycleState(this.params, this.lifecycleEval);
     const isFlat2D = this.params.formMode === 'plane2d';
     const useStable2D = isFlat2D && this.params.stable2DMesh && this.stable2DEdges.length > 0;
-    const breathScale = isFlat2D ? 1.0 : 1.0 + Math.sin(elapsedTime * 0.55) * 0.014;
 
-    this.nodeMat.uniforms.uTime.value = elapsedTime;
-    this.dustMat.uniforms.uTime.value = elapsedTime;
-    this.auraMat.uniforms.uTime.value = elapsedTime;
+    // Smooth phase integration prevents phase jumping when breathing & motion slow into twilight/death
+    const speed = this.params.waveSpeed * lc.waveSpeedScale;
+    this.wavePhase += safeDt * speed;
+    this.breathPhase += safeDt * 0.55 * (0.1 + 0.9 * lc.waveSpeedScale);
+    this.twinklePhase += safeDt * (0.18 + 0.82 * lc.waveSpeedScale);
+    this.dustPhase += safeDt * (0.12 + 0.88 * lc.waveSpeedScale);
+
+    const breathAmp = 0.014 * (0.15 + 0.85 * lc.waveAmpScale);
+    const breathScale = isFlat2D ? 1.0 : 1.0 + Math.sin(this.breathPhase) * breathAmp;
+
+    // Sync lifecycle-modulated shader uniforms (zero CPU buffer recolor)
+    this.nodeMat.uniforms.uTime.value = this.twinklePhase;
+    this.nodeMat.uniforms.uBrightness.value = lc.nodeBrightness;
+    this.nodeMat.uniforms.uDesaturate.value = lc.desaturate;
+    this.nodeMat.uniforms.uYouthTint.value = lc.youthTint;
+    this.nodeMat.uniforms.uTwilightTint.value = lc.twilightTint;
+
+    this.lineMat.uniforms.uOpacity.value = this.params.lineOpacity;
+    this.lineMat.uniforms.uDesaturate.value = lc.desaturate;
+    this.lineMat.uniforms.uYouthTint.value = lc.youthTint;
+    this.lineMat.uniforms.uTwilightTint.value = lc.twilightTint;
+
+    this.ribbonMat.uniforms.uIntensity.value = this.params.pulseIntensity * lc.pulseIntensityScale;
+    this.ribbonMat.uniforms.uDesaturate.value = lc.desaturate;
+    this.headMat.uniforms.uIntensity.value = this.params.pulseIntensity * lc.pulseIntensityScale;
+    this.headMat.uniforms.uDesaturate.value = lc.desaturate;
+
+    this.dustMat.uniforms.uTime.value = this.dustPhase;
+    this.dustMat.uniforms.uScale.value = lc.volumeScale;
+    this.dustMat.uniforms.uAlphaScale.value = lc.dustAlphaScale;
+    this.dustMat.uniforms.uDissolveOutward.value = lc.dustDissolveOutward;
+    this.dustMat.uniforms.uCollapsePull.value = lc.dustCollapsePull;
+    this.dustMat.uniforms.uDesaturate.value = lc.desaturate;
+    this.dustMat.uniforms.uYouthTint.value = lc.youthTint;
+    this.dustMat.uniforms.uTwilightTint.value = lc.twilightTint;
+
+    this.auraMat.uniforms.uTime.value = this.twinklePhase;
+    this.auraMat.uniforms.uIntensity.value = this.params.innerCoreGlow * lc.auraIntensityScale;
+    this.auraMat.uniforms.uDesaturate.value = lc.desaturate;
+    this.auraMat.uniforms.uRebirthGlow.value = lc.rebirthGlow;
+    this.auraMesh.scale.setScalar(this.baseAuraScale * lc.auraSizeScale);
     if (!isFlat2D) {
       this.auraMesh.quaternion.copy(camera.quaternion);
     } else {
@@ -1377,28 +1681,45 @@ export class NeuralMind {
     const nodes = this.nodes;
     const nCount = nodes.length;
     // Keep 2D wave amplitude slightly disciplined so stable Delaunay triangles never fold over
-    const amp = useStable2D ? Math.min(this.params.waveAmp, 0.24) : this.params.waveAmp;
-    const speed = this.params.waveSpeed;
-    const connectDist = Math.max(0.4, this.params.connectDist * (isFlat2D ? 0.96 : 1.0));
+    const baseAmp = useStable2D ? Math.min(this.params.waveAmp, 0.24) : this.params.waveAmp;
+    const amp = baseAmp * lc.waveAmpScale * (0.35 + 0.65 * lc.volumeScale);
+    const baseConnectDist = Math.max(0.4, this.params.connectDist * (isFlat2D ? 0.96 : 1.0));
+    const connectDist = Math.max(0.16, baseConnectDist * lc.connectDistScale);
     const connectDistSq = connectDist * connectDist;
     const invCell = 1.0 / connectDist;
-    const maxConn = Math.max(1, Math.round(this.params.maxConnections));
+    const maxConn = lc.active
+      ? Math.max(0, Math.round(this.params.maxConnections * lc.maxConnScale))
+      : Math.max(1, Math.round(this.params.maxConnections));
 
-    const gravRadius = Math.max(1.2, this.params.mouseGravityRadius);
+    const gravRadius = Math.max(1.2, this.params.mouseGravityRadius * (0.45 + 0.55 * lc.volumeScale));
     const gravRadiusSq = gravRadius * gravRadius;
     const gravSigmaSq = gravRadiusSq * 0.42;
     const gravSign = this.params.mouseGravityMode === 'repel' ? -1.0 : 1.0;
-    const gravStr = this.params.mouseGravityStrength * this.cursorWeight;
+    const gravStr = this.params.mouseGravityStrength * this.cursorWeight * (1.0 - lc.deathProgress * 0.85);
     const springLerp = 1.0 - Math.exp(-safeDt * 6.2);
 
     this.cellMap.clear();
     this.connCounts.fill(0);
+    this.aliveCount = 0;
+    this.visibleNodeCount = 0;
 
     let closestCursorNode = -1;
     let closestCursorDistSq = gravRadiusSq * 0.65;
     const decay = Math.exp(-safeDt * 2.4);
 
-    // 1. Update node live positions, elastic mouse gravity, excitation & refractory timers
+    const lcActive = lc.active;
+    const isRebirthStage = lc.stage === 'rebirth';
+    const morphFactor = lc.morphFactor;
+    const volScale = lc.volumeScale;
+    const birthThresh = lc.nodeBirthThreshold;
+    const isGrowingForward =
+      lcActive && this.prevBirthThresh >= 0 && birthThresh > this.prevBirthThresh + 1e-4;
+    this.prevBirthThresh = birthThresh;
+    const decayDrive = lc.aging * 0.56 + lc.deathProgress * 0.64;
+    const isDissolveDeath = lcActive && lc.deathStyle === 'dissolve' && decayDrive > 0.001;
+    const isCollapseDeath = lcActive && lc.deathStyle === 'collapse' && decayDrive > 0.001;
+
+    // 1. Update node live positions, lifecycle morphogenesis, death kinematics, gravity & vitality
     for (let i = 0; i < nCount; i++) {
       const n = nodes[i];
       this.adjacency[i].length = 0;
@@ -1408,14 +1729,88 @@ export class NeuralMind {
         n.refractory = Math.max(0, n.refractory - safeDt);
       }
 
-      const t = elapsedTime * speed * n.speedScale;
-      const a = amp * n.ampScale;
-      const rx = n.basePos.x * breathScale + Math.sin(t + n.phaseX) * a;
-      const ry = n.basePos.y * breathScale + Math.cos(t * 0.87 + n.phaseY) * a * 0.85;
-      const rz = isFlat2D ? 0 : n.basePos.z * breathScale + Math.sin(t * 1.13 + n.phaseZ) * a;
+      const prevVitality = n.vitality;
+      let born = 1.0;
+      let nodeDeath = 0;
+      if (lcActive) {
+        if (isRebirthStage) {
+          born = smoothstep(n.birthOrder - 0.008, n.birthOrder + 0.022, birthThresh);
+          n.vitality = born;
+        } else {
+          born = smoothstep(n.birthOrder - 0.015, n.birthOrder + 0.035, birthThresh);
+          nodeDeath =
+            decayDrive > 0.001
+              ? smoothstep(n.deathOrder * 0.78, n.deathOrder * 0.78 + 0.24, decayDrive)
+              : 0;
+          n.vitality = clamp(born * (1.0 - nodeDeath), 0, 1);
+          // Neurogenesis budding twinkle as each newly born neuron sprouts into the growing network
+          if (isGrowingForward && prevVitality <= 0.05 && n.vitality > 0.05) {
+            n.excitation = Math.max(n.excitation, 0.58);
+          }
+        }
+      } else {
+        n.vitality = 1.0;
+      }
+
+      this.nodeVitality[i] = n.vitality;
+      if (n.vitality > 0.12) {
+        this.visibleNodeCount++;
+      }
+      if (n.vitality > 0.22) {
+        this.aliveIndices[this.aliveCount++] = i;
+      }
+
+      // Continuous embryonic vesicle -> sculpted mature brain coordinate interpolation
+      let bx: number;
+      let by: number;
+      let bz: number;
+      if (lcActive) {
+        const sproutPop = 0.84 + 0.16 * born;
+        const effScale = volScale * sproutPop;
+        bx = (n.embryoPos.x + (n.basePos.x - n.embryoPos.x) * morphFactor) * effScale;
+        by = (n.embryoPos.y + (n.basePos.y - n.embryoPos.y) * morphFactor) * effScale;
+        bz = isFlat2D
+          ? 0
+          : (n.embryoPos.z + (n.basePos.z - n.embryoPos.z) * morphFactor) * effScale;
+
+        if (isDissolveDeath && nodeDeath > 0.005) {
+          const driftAmt = Math.pow(nodeDeath, 1.45) * (isFlat2D ? 2.6 : 3.2);
+          bx += n.driftDir.x * driftAmt;
+          by += n.driftDir.y * driftAmt;
+          if (!isFlat2D) bz += n.driftDir.z * driftAmt;
+        } else if (isCollapseDeath && nodeDeath > 0.005) {
+          const pull = Math.pow(nodeDeath, 1.35) * 0.78;
+          const swirl = nodeDeath * 0.9;
+          const cosS = Math.cos(swirl);
+          const sinS = Math.sin(swirl);
+          const keep = 1.0 - pull;
+          if (isFlat2D) {
+            const nx = bx * cosS - by * sinS;
+            const ny = bx * sinS + by * cosS;
+            bx = nx * keep;
+            by = ny * keep;
+          } else {
+            const nx = bx * cosS - bz * sinS;
+            const nz = bx * sinS + bz * cosS;
+            bx = nx * keep;
+            by *= keep;
+            bz = nz * keep;
+          }
+        }
+      } else {
+        bx = n.basePos.x;
+        by = n.basePos.y;
+        bz = isFlat2D ? 0 : n.basePos.z;
+      }
+
+      const t = this.wavePhase * n.speedScale;
+      const a = amp * n.ampScale * (lcActive ? 0.35 + 0.65 * n.vitality : 1.0);
+      const rx = bx * breathScale + Math.sin(t + n.phaseX) * a;
+      const ry = by * breathScale + Math.cos(t * 0.87 + n.phaseY) * a * 0.85;
+      const rz = isFlat2D ? 0 : bz * breathScale + Math.sin(t * 1.13 + n.phaseZ) * a;
 
       this.tmpDesiredOffset.set(0, 0, 0);
-      if (gravStr > 0.005) {
+      if (gravStr > 0.005 && n.vitality > 0.08) {
         this.tmpDelta.set(
           this.smoothCursorPos.x - rx,
           this.smoothCursorPos.y - ry,
@@ -1426,14 +1821,14 @@ export class NeuralMind {
           const d = Math.sqrt(dSq);
           const falloff = Math.exp(-dSq / gravSigmaSq);
           // Cap elastic pull subtly in stable 2D Delaunay mode so triangles flex without inverting
-          const maxCap = useStable2D ? 0.68 : 1.35;
-          const maxDisplacement = Math.min(d * 0.36, maxCap) * gravStr * falloff;
+          const maxCap = (useStable2D ? 0.68 : 1.35) * (0.35 + 0.65 * volScale);
+          const maxDisplacement = Math.min(d * 0.36, maxCap) * gravStr * falloff * n.vitality;
           this.tmpDesiredOffset.copy(this.tmpDelta).multiplyScalar((gravSign * maxDisplacement) / d);
 
           if (falloff > 0.25) {
-            n.excitation = Math.max(n.excitation, falloff * 0.52 * this.cursorWeight);
+            n.excitation = Math.max(n.excitation, falloff * 0.52 * this.cursorWeight * n.vitality);
           }
-          if (dSq < closestCursorDistSq) {
+          if (dSq < closestCursorDistSq && n.vitality > 0.25) {
             closestCursorDistSq = dSq;
             closestCursorNode = i;
           }
@@ -1452,7 +1847,7 @@ export class NeuralMind {
       this.nodePositions[i * 3 + 2] = lz;
       this.nodeExcite[i] = n.excitation;
 
-      if (!useStable2D) {
+      if (!useStable2D && n.vitality > 0.08 && maxConn > 0) {
         const cx = Math.floor(lx * invCell);
         const cy = Math.floor(ly * invCell);
         const cz = Math.floor(lz * invCell);
@@ -1468,61 +1863,74 @@ export class NeuralMind {
 
     (this.nodeGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
     (this.nodeGeo.attributes.aExcite as THREE.BufferAttribute).needsUpdate = true;
+    (this.nodeGeo.attributes.aVitality as THREE.BufferAttribute).needsUpdate = true;
 
     // 2. Build topological connections:
     //    - In 2D Stable Mode: crisp zero-crossing Delaunay triangulation (no acute scratches!)
     //    - In 3D Modes (or dynamic 2D): spatial-hashed proximity with collinear acute-angle guard
     let segCount = 0;
+    const edgeLifeFactor = lc.synapseStrength * lc.lineAlphaScale;
 
     if (useStable2D) {
-      const eCount = Math.min(this.stable2DEdges.length, MAX_EDGES);
-      for (let e = 0; e < eCount; e++) {
-        const [i, j] = this.stable2DEdges[e];
-        const ni = nodes[i];
-        const nj = nodes[j];
-        const pi = ni.livePos;
-        const pj = nj.livePos;
+      if (edgeLifeFactor > 0.008) {
+        const eCount = Math.min(this.stable2DEdges.length, MAX_EDGES);
+        for (let e = 0; e < eCount; e++) {
+          const [i, j] = this.stable2DEdges[e];
+          const ni = nodes[i];
+          const nj = nodes[j];
+          const pairVit = Math.min(ni.vitality, nj.vitality);
+          if (pairVit < 0.06) continue;
 
-        const liveDist = pi.distanceTo(pj);
-        const restDist = Math.max(0.25, this.stable2DRestLens[e]);
-        // Subtle elastic breathing: compressed edges glow slightly warmer, stretched edges soften gracefully
-        const stretchFactor = clamp(1.18 - (liveDist / restDist) * 0.42, 0.32, 1.0);
-        // Gentle radial feathering near outer 2D rim
-        const rimSoft = 1.0 - smoothstep(0.75, 1.12, Math.max(ni.radialDepth, nj.radialDepth)) * 0.55;
-        const exciteBoost = (ni.excitation + nj.excitation) * 0.55;
-        const alpha = Math.min(1.0, stretchFactor * rimSoft * (0.72 + exciteBoost * 1.15));
+          const pi = ni.livePos;
+          const pj = nj.livePos;
 
-        const vIdx = segCount * 2;
-        const pOff = vIdx * 3;
-        this.linePositions[pOff] = pi.x;
-        this.linePositions[pOff + 1] = pi.y;
-        this.linePositions[pOff + 2] = pi.z;
-        this.linePositions[pOff + 3] = pj.x;
-        this.linePositions[pOff + 4] = pj.y;
-        this.linePositions[pOff + 5] = pj.z;
+          const liveDist = pi.distanceTo(pj);
+          const restDist = Math.max(0.08, this.stable2DRestLens[e] * volScale);
+          // Subtle elastic breathing: compressed edges glow slightly warmer, stretched edges soften gracefully
+          const stretchFactor = clamp(1.18 - (liveDist / restDist) * 0.42, 0.32, 1.0);
+          // Gentle radial feathering near outer 2D rim
+          const rimSoft =
+            1.0 - smoothstep(0.75, 1.12, Math.max(ni.radialDepth, nj.radialDepth)) * 0.55;
+          const exciteBoost = (ni.excitation + nj.excitation) * 0.55;
+          const alpha = Math.min(
+            1.0,
+            stretchFactor * rimSoft * (0.72 + exciteBoost * 1.15) * pairVit * edgeLifeFactor
+          );
+          if (alpha < 0.012) continue;
 
-        const whiteBoostI = ni.excitation * 0.48;
-        const whiteBoostJ = nj.excitation * 0.48;
-        this.lineColors[pOff] = Math.min(1.4, ni.baseColor.r + whiteBoostI);
-        this.lineColors[pOff + 1] = Math.min(1.4, ni.baseColor.g + whiteBoostI);
-        this.lineColors[pOff + 2] = Math.min(1.4, ni.baseColor.b + whiteBoostI);
-        this.lineColors[pOff + 3] = Math.min(1.4, nj.baseColor.r + whiteBoostJ);
-        this.lineColors[pOff + 4] = Math.min(1.4, nj.baseColor.g + whiteBoostJ);
-        this.lineColors[pOff + 5] = Math.min(1.4, nj.baseColor.b + whiteBoostJ);
+          const vIdx = segCount * 2;
+          const pOff = vIdx * 3;
+          this.linePositions[pOff] = pi.x;
+          this.linePositions[pOff + 1] = pi.y;
+          this.linePositions[pOff + 2] = pi.z;
+          this.linePositions[pOff + 3] = pj.x;
+          this.linePositions[pOff + 4] = pj.y;
+          this.linePositions[pOff + 5] = pj.z;
 
-        this.lineAlphas[vIdx] = alpha;
-        this.lineAlphas[vIdx + 1] = alpha;
+          const whiteBoostI = ni.excitation * 0.48;
+          const whiteBoostJ = nj.excitation * 0.48;
+          this.lineColors[pOff] = Math.min(1.4, ni.baseColor.r + whiteBoostI);
+          this.lineColors[pOff + 1] = Math.min(1.4, ni.baseColor.g + whiteBoostI);
+          this.lineColors[pOff + 2] = Math.min(1.4, ni.baseColor.b + whiteBoostI);
+          this.lineColors[pOff + 3] = Math.min(1.4, nj.baseColor.r + whiteBoostJ);
+          this.lineColors[pOff + 4] = Math.min(1.4, nj.baseColor.g + whiteBoostJ);
+          this.lineColors[pOff + 5] = Math.min(1.4, nj.baseColor.b + whiteBoostJ);
 
-        this.adjacency[i].push(j);
-        this.adjacency[j].push(i);
-        segCount++;
+          this.lineAlphas[vIdx] = alpha;
+          this.lineAlphas[vIdx + 1] = alpha;
+
+          this.adjacency[i].push(j);
+          this.adjacency[j].push(i);
+          segCount++;
+        }
       }
-    } else {
+    } else if (maxConn > 0 && edgeLifeFactor > 0.008) {
       const dzRange = isFlat2D ? 0 : 1;
 
       for (let i = 0; i < nCount && segCount < MAX_EDGES; i++) {
         if (this.connCounts[i] >= maxConn) continue;
         const ni = nodes[i];
+        if (ni.vitality < 0.08) continue;
         const pi = ni.livePos;
         const cx = Math.floor(pi.x * invCell);
         const cy = Math.floor(pi.y * invCell);
@@ -1541,6 +1949,9 @@ export class NeuralMind {
                 if (this.connCounts[j] >= maxConn) continue;
 
                 const nj = nodes[j];
+                const pairVit = Math.min(ni.vitality, nj.vitality);
+                if (pairVit < 0.08) continue;
+
                 const pj = nj.livePos;
                 const distSq = pi.distanceToSquared(pj);
                 if (distSq < connectDistSq && distSq > 1e-4) {
@@ -1570,7 +1981,11 @@ export class NeuralMind {
 
                   const tFade = 1.0 - dist / connectDist;
                   const exciteBoost = (ni.excitation + nj.excitation) * 0.55;
-                  const alpha = Math.min(1.0, tFade * tFade * (1.0 + exciteBoost * 1.4));
+                  const alpha = Math.min(
+                    1.0,
+                    tFade * tFade * (1.0 + exciteBoost * 1.4) * pairVit * edgeLifeFactor
+                  );
+                  if (alpha < 0.01) continue;
 
                   const vIdx = segCount * 2;
                   const pOff = vIdx * 3;
@@ -1621,24 +2036,60 @@ export class NeuralMind {
       this.params.enablePulses &&
       gravityActive &&
       closestCursorNode >= 0 &&
-      this.mouseSparkCooldown <= 0
+      this.mouseSparkCooldown <= 0 &&
+      (!lcActive || lc.pulseRateScale > 0.02)
     ) {
-      const makeLong = this.rng.next() < this.params.longPulseRatio;
-      this.sparkNode(closestCursorNode, makeLong, 2);
+      const effectiveLongRatio = clamp(this.params.longPulseRatio * lc.longPulseRatioScale, 0, 0.85);
+      const makeLong = this.rng.next() < effectiveLongRatio;
+      const splitBudget = lcActive ? (lc.pulseSplitScale > 1.25 ? 3 : lc.pulseSplitScale < 0.2 ? 1 : 2) : 2;
+      this.sparkNode(closestCursorNode, makeLong, splitBudget);
       this.mouseSparkCooldown = 0.34;
     }
 
-    // 3. Advance & spawn living synaptic pulses + build silky camera-facing tapered comet ribbons!
+    // 3. Advance & spawn living synaptic pulses + peak thought surges + tapered comet ribbons!
     if (this.params.enablePulses) {
-      this.pulseSpawnAccum += safeDt * this.params.pulseRate;
-      while (this.pulseSpawnAccum >= 1.0) {
-        this.pulseSpawnAccum -= 1.0;
-        const seedIdx = Math.floor(this.rng.next() * nCount);
-        const isLong = this.rng.next() < this.params.longPulseRatio;
-        this.sparkNode(seedIdx, isLong, 2);
+      const effectivePulseRate = this.params.pulseRate * lc.pulseRateScale;
+      const effectiveLongRatio = clamp(this.params.longPulseRatio * lc.longPulseRatioScale, 0, 0.85);
+      const spawnSplitBudget = lcActive
+        ? lc.pulseSplitScale > 1.25
+          ? 3
+          : lc.pulseSplitScale < 0.2
+            ? 1
+            : 2
+        : 2;
+
+      if (effectivePulseRate > 0.005 && (!lcActive || this.aliveCount > 0)) {
+        this.pulseSpawnAccum += safeDt * effectivePulseRate;
+        while (this.pulseSpawnAccum >= 1.0) {
+          this.pulseSpawnAccum -= 1.0;
+          const seedIdx = lcActive
+            ? this.aliveIndices[Math.floor(this.rng.next() * this.aliveCount)]
+            : Math.floor(this.rng.next() * nCount);
+          const isLong = this.rng.next() < effectiveLongRatio;
+          this.sparkNode(seedIdx, isLong, spawnSplitBudget);
+        }
+
+        // Periodic cascading "eureka" thought surges during high-energy prime peaks
+        if (lc.surgeRate > 0.005 && this.aliveCount > 0) {
+          this.surgeAccum += safeDt * lc.surgeRate;
+          if (this.surgeAccum >= 1.0) {
+            this.surgeAccum -= 1.0;
+            const surgeSparks = Math.min(8, Math.max(3, Math.round(2.5 + lc.activity * 2.8)));
+            for (let s = 0; s < surgeSparks; s++) {
+              const seedIdx = this.aliveIndices[Math.floor(this.rng.next() * this.aliveCount)];
+              this.sparkNode(seedIdx, s < Math.ceil(surgeSparks * 0.55), 3);
+            }
+          }
+        } else {
+          this.surgeAccum = 0;
+        }
+      } else {
+        this.pulseSpawnAccum = 0;
+        this.surgeAccum = 0;
       }
     } else {
       this.pulses.length = 0;
+      this.surgeAccum = 0;
     }
 
     let ribbonVertCount = 0;
@@ -1646,15 +2097,18 @@ export class NeuralMind {
     let headCount = 0;
     const zLift = isFlat2D ? 0.04 : 0.0;
     const camPos = camera.position;
+    const headScaleMod = lcActive ? 0.45 + 0.55 * volScale : 1.0;
 
     for (let i = this.pulses.length - 1; i >= 0; i--) {
       const pulse = this.pulses[i];
       const targetBaseSpeed =
-        this.params.pulseSpeed * (pulse.isLongPath ? this.params.longPulseSpeedMult : 1.0);
-      const effectiveSpeed = Math.max(0.3, (pulse.speed + targetBaseSpeed) * 0.5);
+        this.params.pulseSpeed *
+        (pulse.isLongPath ? this.params.longPulseSpeedMult : 1.0) *
+        lc.pulseSpeedScale;
+      const effectiveSpeed = Math.max(0.24, (pulse.speed + targetBaseSpeed) * 0.5);
       const effectiveMaxTail = Math.max(
-        0.4,
-        this.params.pulseTailLength * (pulse.isLongPath ? 1.5 : 0.92)
+        0.24,
+        this.params.pulseTailLength * (pulse.isLongPath ? 1.5 : 0.92) * lc.pulseTailScale
       );
       pulse.tailMaxLen = effectiveMaxTail;
 
@@ -1665,14 +2119,18 @@ export class NeuralMind {
         continue;
       }
 
+      if (lcActive && (nodeA.vitality < 0.12 || nodeB.vitality < 0.12 || lc.deathProgress > 0.72)) {
+        pulse.draining = true;
+      }
+
       if (pulse.draining) {
-        pulse.drainDist += effectiveSpeed * safeDt;
+        pulse.drainDist += Math.max(0.65, effectiveSpeed) * safeDt;
         if (pulse.drainDist >= effectiveMaxTail) {
           this.pulses.splice(i, 1);
           continue;
         }
       } else {
-        const edgeLen = Math.max(0.25, nodeA.livePos.distanceTo(nodeB.livePos));
+        const edgeLen = Math.max(0.12, nodeA.livePos.distanceTo(nodeB.livePos));
         pulse.progress += (effectiveSpeed * safeDt) / edgeLen;
         if (pulse.progress >= 1.0) {
           this.handlePulseArrival(pulse);
@@ -1700,7 +2158,8 @@ export class NeuralMind {
         this.headColors[h3] = pulse.color.r;
         this.headColors[h3 + 1] = pulse.color.g;
         this.headColors[h3 + 2] = pulse.color.b;
-        this.headSizes[headCount] = (pulse.isLongPath ? 7.6 : 5.8) * this.params.nodeSize;
+        this.headSizes[headCount] =
+          (pulse.isLongPath ? 7.6 : 5.8) * this.params.nodeSize * headScaleMod;
         headCount++;
       }
 
@@ -1748,13 +2207,19 @@ export class NeuralMind {
       if (m < 2) continue;
 
       // Check ribbon buffer budget before emitting this comet
-      if (ribbonVertCount + m * 2 >= MAX_RIBBON_VERTS || ribbonIndexCount + (m - 1) * 6 >= MAX_RIBBON_INDICES) {
+      if (
+        ribbonVertCount + m * 2 >= MAX_RIBBON_VERTS ||
+        ribbonIndexCount + (m - 1) * 6 >= MAX_RIBBON_INDICES
+      ) {
         continue;
       }
 
       // Precompute cumulative arc length along smoothed comet spine
       const baseHalfWidth =
-        this.params.pulseTailWidth * (pulse.isLongPath ? 1.32 : 0.92) * (0.75 + 0.25 * this.params.nodeSize);
+        this.params.pulseTailWidth *
+        (pulse.isLongPath ? 1.32 : 0.92) *
+        (0.75 + 0.25 * this.params.nodeSize) *
+        lc.pulseWidthScale;
       const strengthVal = pulse.isLongPath ? 1.05 : 0.88;
       let cumDist = 0;
       const firstVert = ribbonVertCount;
