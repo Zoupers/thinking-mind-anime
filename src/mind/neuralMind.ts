@@ -451,7 +451,6 @@ export class NeuralMind {
 
     this.ribbonMat = new THREE.ShaderMaterial({
       uniforms: {
-        uTime: { value: 0 },
         uIntensity: { value: params.pulseIntensity },
       },
       vertexShader: /* glsl */ `
@@ -474,7 +473,6 @@ export class NeuralMind {
         }
       `,
       fragmentShader: /* glsl */ `
-        uniform float uTime;
         uniform float uIntensity;
 
         varying vec3 vColor;
@@ -495,14 +493,10 @@ export class NeuralMind {
           float tailFade = pow(max(0.0, 1.0 - vAlong), 2.35);
           float noseRound = smoothstep(0.0, 0.022, vAlong + (1.0 - across) * 0.028);
 
-          // Subtle stardust plasma shimmer along the comet tail
-          float shimmer = 0.90 + 0.14 * sin(vAlong * 24.0 - uTime * 9.5);
-
           float alpha =
             (coreSpine * 0.88 + featherHalo * 0.28) *
             tailFade *
             noseRound *
-            shimmer *
             vStrength;
 
           // Blazing white-hot head -> rich pulse hue -> wispy vanishing tail
@@ -1353,7 +1347,6 @@ export class NeuralMind {
     this.nodeMat.uniforms.uTime.value = elapsedTime;
     this.dustMat.uniforms.uTime.value = elapsedTime;
     this.auraMat.uniforms.uTime.value = elapsedTime;
-    this.ribbonMat.uniforms.uTime.value = elapsedTime;
     if (!isFlat2D) {
       this.auraMesh.quaternion.copy(camera.quaternion);
     } else {

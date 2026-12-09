@@ -2,10 +2,10 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
-import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { SeededRandom } from './math/random';
 import { NeuralMind } from './mind/neuralMind';
+import { SmoothBloomPass } from './postprocessing/SmoothBloomPass';
 import {
   ColorTheme,
   DEFAULT_MIND_PARAMS,
@@ -50,7 +50,8 @@ export class ThinkingMindScene {
   public readonly params: MindParams;
 
   private composer: EffectComposer;
-  private bloomPass: UnrealBloomPass;
+  private bloomPass: SmoothBloomPass;
+  private outputPass: OutputPass;
   private clock = new THREE.Clock();
   private lastElapsed = 0;
   private rafId = 0;
@@ -102,8 +103,9 @@ export class ThinkingMindScene {
       alpha: isTransparent,
       powerPreference: 'high-performance',
     });
+    const pixelRatio = Math.min(window.devicePixelRatio || 1, this.pixelRatioCap);
     this.renderer.setSize(width, height);
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.pixelRatioCap));
+    this.renderer.setPixelRatio(pixelRatio);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = this.params.exposure;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -142,17 +144,24 @@ export class ThinkingMindScene {
       this.addCosmicStarfield();
     }
 
-    this.composer = new EffectComposer(this.renderer);
+    // WebGL2 4x MSAA half-float HDR target prevents sub-pixel ribbon aliasing before bloom
+    const composerTarget = new THREE.WebGLRenderTarget(width, height, {
+      type: THREE.HalfFloatType,
+      samples: this.renderer.capabilities.isWebGL2 ? 4 : 0,
+    });
+    this.composer = new EffectComposer(this.renderer, composerTarget);
+    this.composer.setSize(width, height);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
 
-    this.bloomPass = new UnrealBloomPass(
-      new THREE.Vector2(width, height),
+    this.bloomPass = new SmoothBloomPass(
+      new THREE.Vector2(width * pixelRatio, height * pixelRatio),
       this.params.bloomStrength,
       this.params.bloomRadius,
       this.params.bloomThreshold
     );
     this.composer.addPass(this.bloomPass);
-    this.composer.addPass(new OutputPass());
+    this.outputPass = new OutputPass();
+    this.composer.addPass(this.outputPass);
 
     this.rebuildMind();
 
@@ -404,11 +413,13 @@ export class ThinkingMindScene {
     if (this.disposed) return;
     const width = Math.max(1, this.container.clientWidth || window.innerWidth);
     const height = Math.max(1, this.container.clientHeight || window.innerHeight);
+    const pixelRatio = Math.min(window.devicePixelRatio || 1, this.pixelRatioCap);
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
+    this.renderer.setPixelRatio(pixelRatio);
     this.renderer.setSize(width, height);
+    this.composer.setPixelRatio(pixelRatio);
     this.composer.setSize(width, height);
-    this.bloomPass.setSize(width, height);
   }
 
   private onDoubleClick = (): void => {
@@ -507,6 +518,8 @@ export class ThinkingMindScene {
     this.skyMat?.dispose();
     this.starGeo?.dispose();
     this.starMat?.dispose();
+    this.bloomPass.dispose();
+    this.outputPass.dispose();
     this.composer.dispose();
     this.controls.dispose();
     this.renderer.dispose();
